@@ -7,7 +7,7 @@ struct Problem: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
-enum Kind: String, CaseIterable, Sendable {
+enum Kind: String, CaseIterable, Sendable, Codable {
     case photo = "Photos", video = "Videos", screenshot = "Screenshots"
     case recording = "Screen recordings", live = "Live Photos", special = "RAW & other"
     var icon: String {
@@ -56,6 +56,7 @@ struct Settings: Sendable {
     var end = Date()
     var hidden = false, shared = false, network = true, skip = true
     var preset = Preset.high
+    var performance = Performance.balanced
     var layout = Layout.month
 }
 
@@ -86,6 +87,7 @@ struct Library: Sendable {
     var albums = [Album]()
     var memberships = [String: Set<String>]()
     var limited = false
+    var reused = 0
 
     static func scan(progress: @escaping @Sendable (String) -> Void) async throws -> Library {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -100,11 +102,20 @@ struct Library: Sendable {
         options.includeAssetSourceTypes = [.typeUserLibrary, .typeCloudShared, .typeiTunesSynced]
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         let assets = PHAsset.fetchAssets(with: options)
+        let url = URL.cachesDirectory.appendingPathComponent("local.rsahani.PhotosExporter/scan-v1.plist")
+        var cache = ScanCache(url)
+        var next = [String:ScanEntry]()
         for i in 0..<assets.count {
             try Task.checkCancellation()
             if i % 250 == 0 { progress("Reading library · \(i.formatted()) of \(assets.count.formatted())") }
             autoreleasepool {
                 let a = assets.object(at: i)
+                if !a.isHidden, let entry = cache.lookup(a.localIdentifier,revision:a.modificationDate) {
+                    library.items.append(Item(asset:a,kind:entry.kind,name:entry.name,size:entry.size))
+                    next[a.localIdentifier] = entry
+                    library.reused += 1
+                    return
+                }
                 let files = sourceFiles(a)
                 let kind: Kind
                 if a.mediaType == .video {
@@ -118,8 +129,17 @@ struct Library: Sendable {
                 } else { kind = .photo }
                 let sizes = files.compactMap { $0.dataSize }
                 let total = sizes.count == files.count && !sizes.isEmpty ? Int64(sizes.reduce(0,+)) : nil
-                library.items.append(Item(asset: a, kind: kind, name: files.first?.filename ?? "Media", size: total))
+                let name = files.first?.filename ?? "Media"
+                library.items.append(Item(asset:a,kind:kind,name:name,size:total))
+                if !a.isHidden, let revision = a.modificationDate, let total {
+                    next[a.localIdentifier] = ScanEntry(revision:revision,kind:kind,name:name,size:total)
+                }
             }
+        }
+        try Task.checkCancellation()
+        if library.reused != next.count || library.reused != cache.entries.count {
+            cache.entries = next
+            cache.save()
         }
         let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
         for i in 0..<albums.count {
@@ -157,10 +177,10 @@ struct Library: Sendable {
     }
 }
 
-func sample(_ items: [Item]) -> [Item] {
+func sample<T: ExportItem>(_ items: [T]) -> [T] {
     guard items.count > 20 else { return items }
     var groups = Dictionary(grouping: items, by: \.kind)
-    var result = [Item]()
+    var result = [T]()
     while result.count < 20 {
         for kind in Kind.allCases where result.count < 20 {
             if let next = groups[kind]?.popLast() { result.append(next) }
@@ -171,4 +191,37 @@ func sample(_ items: [Item]) -> [Item] {
 
 func bytes(_ size: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+}
+
+struct ScanEntry: Codable {
+    let revision: Date
+    let kind: Kind
+    let name: String
+    let size: Int64
+}
+
+struct ScanCache {
+    let url: URL
+    var entries: [String:ScanEntry] = [:]
+
+    init(_ url: URL) {
+        self.url = url
+        if let data = try? Data(contentsOf: url),
+           let saved = try? PropertyListDecoder().decode([String:ScanEntry].self,from:data) {
+            entries = saved
+        }
+    }
+
+    func lookup(_ id: String, revision: Date?) -> ScanEntry? {
+        guard let entry = entries[id], entry.revision == revision else { return nil }
+        return entry
+    }
+
+    func save() {
+        do {
+            try fm.createDirectory(at:url.deletingLastPathComponent(),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            try PropertyListEncoder().encode(entries).write(to:url,options:.atomic)
+            try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:url.path)
+        } catch { /* An unavailable cache must never block scanning. */ }
+    }
 }

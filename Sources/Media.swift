@@ -7,20 +7,30 @@ import Photos
 typealias ProgressNote = @Sendable (String) -> Void
 
 enum Media {
-    static func validate(_ url: URL, type: UTType) async throws {
+    static func validate(_ url: URL, type: UTType, checkingOlderCopy: Bool = false) async throws {
         _ = try length(url)
         let ext = url.pathExtension.lowercased()
         let image = type.conforms(to: .image) || ["jpeg","jpg","heic","heif","gif","png","tif","tiff","webp","avif"].contains(ext)
         let movie = type.conforms(to: .movie) || ["mov","mp4","m4v","avi","3gp"].contains(ext)
-        if image, !type.conforms(to: .rawImage) {
-            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) > 0,
-                  CGImageSourceGetStatus(src) == .statusComplete,
-                  CGImageSourceCopyPropertiesAtIndex(src, 0, nil) != nil else { throw Problem("Unreadable image") }
+        if image, checkingOlderCopy || !type.conforms(to: .rawImage) {
+            try autoreleasepool {
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), CGImageSourceGetCount(src) > 0,
+                      CGImageSourceGetStatus(src) == .statusComplete,
+                      CGImageSourceCopyPropertiesAtIndex(src, 0, nil) != nil else { throw Problem("Unreadable image") }
+                if checkingOlderCopy {
+                    let options: [CFString:Any] = [kCGImageSourceCreateThumbnailFromImageAlways:true,
+                                                   kCGImageSourceThumbnailMaxPixelSize:256,
+                                                   kCGImageSourceShouldCacheImmediately:true]
+                    guard CGImageSourceCreateThumbnailAtIndex(src,0,options as CFDictionary) != nil else {
+                        throw Problem("Cannot decode image.")
+                    }
+                }
+            }
         } else if movie || type.conforms(to: .audio) {
             let asset = AVURLAsset(url: url)
             let tracks = try await asset.loadTracks(withMediaType: movie ? .video : .audio)
             guard !tracks.isEmpty, try await asset.load(.duration).seconds > 0 else { throw Problem("Unreadable movie or audio") }
-        }
+        } else if checkingOlderCopy { throw Problem("Unknown backup format.") }
     }
 
     static func image(_ input: URL, preset: Preset, screenshot: Bool, orientation: CGImagePropertyOrientation? = nil) throws -> URL {
@@ -125,12 +135,35 @@ enum Media {
     }
 }
 
+// PhotoKit can deliver callbacks from different queues. Consume only the
+// first final result and never resume a suspended worker a second time.
+final class FinalCallback<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: CheckedContinuation<Value, Error>?
+
+    init(_ continuation: CheckedContinuation<Value, Error>) { pending = continuation }
+
+    func finish(_ result: () throws -> Value) {
+        let continuation = lock.withLock {
+            defer { pending = nil }
+            return pending
+        }
+        guard let continuation else { return }
+        continuation.resume(with: Result(catching: result))
+    }
+}
+
 enum Reader {
     static func original(_ r: PHAssetResource, to url: URL, network: Bool, note: @escaping ProgressNote) async throws {
         let o = PHAssetResourceRequestOptions()
         o.isNetworkAccessAllowed = network
         o.progressHandler = { value in note("Downloading · \(Int(value * 100))%") }
-        try await PHAssetResourceManager.default().writeData(for: r, toFile: url, options: o)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void,Error>) in
+            let callback = FinalCallback(continuation)
+            PHAssetResourceManager.default().writeData(for: r, toFile: url, options: o) { error in
+                callback.finish { if let error { throw error } }
+            }
+        }
         if let expected = r.dataSize, try length(url) != Int64(expected) { throw Problem("Incomplete source file.") }
     }
 
@@ -141,13 +174,18 @@ enum Reader {
         o.isNetworkAccessAllowed = network
         o.progressHandler = { value,_,_,_ in note("Downloading · \(Int(value * 100))%") }
         return try await withCheckedThrowingContinuation { continuation in
+            let callback = FinalCallback(continuation)
             PHImageManager.default().requestImageDataAndOrientation(for: asset, options: o) { data, uti, orientation, info in
-                guard let data, let uti, let ext = UTType(uti)?.preferredFilenameExtension else {
-                    continuation.resume(throwing: info?[PHImageErrorKey] as? Error ?? Problem("Edited photo unavailable. Check iCloud access.")); return
+                if info?[PHImageResultIsDegradedKey] as? Bool == true { return }
+                callback.finish {
+                    guard let data, let uti, let ext = UTType(uti)?.preferredFilenameExtension else {
+                        if !network && info?[PHImageResultIsInCloudKey] as? Bool == true { throw CloudNeeded() }
+                        throw info?[PHImageErrorKey] as? Error ?? Problem("Edited photo unavailable. Check iCloud access.")
+                    }
+                    let url = dir.appendingPathComponent("edited." + ext)
+                    try data.write(to: url)
+                    return (url,orientation)
                 }
-                let url = dir.appendingPathComponent("edited." + ext)
-                do { try data.write(to: url); continuation.resume(returning: (url,orientation)) }
-                catch { continuation.resume(throwing: error) }
             }
         }
     }
@@ -159,9 +197,15 @@ enum Reader {
         o.isNetworkAccessAllowed = network
         o.progressHandler = { value,_,_,_ in note("Downloading · \(Int(value * 100))%") }
         return try await withCheckedThrowingContinuation { continuation in
+            let callback = FinalCallback(continuation)
             PHImageManager.default().requestExportSession(forVideo: asset, options: o, exportPreset: Media.videoPreset(preset)) { session,info in
-                if let session { continuation.resume(returning: session) }
-                else { continuation.resume(throwing: info?[PHImageErrorKey] as? Error ?? Problem("Edited video unavailable. Check iCloud access.")) }
+                callback.finish {
+                    guard let session else {
+                        if !network && info?[PHImageResultIsInCloudKey] as? Bool == true { throw CloudNeeded() }
+                        throw info?[PHImageErrorKey] as? Error ?? Problem("Edited video unavailable. Check iCloud access.")
+                    }
+                    return session
+                }
             }
         }
     }

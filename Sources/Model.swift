@@ -27,7 +27,17 @@ import Photos
     @Published var activity = ""
     @Published var stats: Stats?
     @Published var error: String?
-    @Published var started = Date()
+    @Published var snapshot = Snapshot()
+    @Published var elapsed: TimeInterval = 0
+    @Published var reused = 0
+    @Published var trialRun = false
+    @Published var showIssues = false
+    @Published var showCleanup = false
+    @Published private(set) var cleanup: Cleanup?
+    @Published private(set) var removedCount = 0
+    private var started = Date()
+    private var runID = UUID()
+    private var runItems = [Item]()
     private var pauseTime = Date()
     private var library = Library()
     private var available: [Item] = []
@@ -36,6 +46,7 @@ import Photos
 
     init() {
         destination = UserDefaults.standard.url(forKey: "destination")
+        settings.performance = Performance(rawValue: UserDefaults.standard.string(forKey:"performance") ?? "") ?? .balanced
         settings.preset = Preset(rawValue: UserDefaults.standard.string(forKey: "preset") ?? "") ?? .high
         settings.layout = Layout(rawValue: UserDefaults.standard.string(forKey: "layout") ?? "") ?? .month
     }
@@ -54,7 +65,7 @@ import Photos
         }
     }
 
-    func scan() {
+    func scan(review: Bool = false) {
         guard !busy else { return }
         busy = true
         stats = nil
@@ -65,13 +76,43 @@ import Photos
                 let result = try await Library.scan { text in Task { @MainActor in self.activity = text } }
                 try Task.checkCancellation()
                 library = result
+                reused = result.reused
                 albums = result.albums
                 limited = result.limited
                 scanned = true
                 settings.album = ""
                 filter()
+                if review { try await loadPreviousExports() }
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
+    }
+
+    func reviewPreviousExports() {
+        guard !busy else { return }
+        if !scanned { scan(review:true); return }
+        busy = true
+        work = Task {
+            defer { finish() }
+            do { try await loadPreviousExports() }
+            catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+        }
+    }
+
+    private func loadPreviousExports() async throws {
+        guard let destination else { throw Problem("Choose the folder used for your export.") }
+        let items = available.filter { settings.kinds.contains($0.kind) }
+        let store = try Store(Destination(destination),database:Store.historyURL,readOnly:true)
+        let result = try await Engine.previousExports(items,settings:settings,store:store) { count in
+            await MainActor.run {
+                self.activity = "Checking export history · \(count.formatted()) of \(items.count.formatted())"
+            }
+        }
+        try Task.checkCancellation()
+        guard !result.items.isEmpty else {
+            throw Problem("No complete exports matched. Check the folder, compression preset, folder layout and filters used for your backup.")
+        }
+        cleanup = result
+        showCleanup = true
     }
 
     private func selectAlbum() {
@@ -118,11 +159,46 @@ import Photos
             (known.count < selected ? "  + \(selected - known.count) unknown" : "")
     }
 
-    func start(trial: Bool) {
+    func back() {
+        guard !busy else { return }
+        stats = nil
+        runItems = []
+        cleanup = nil
+        removedCount = 0
+    }
+
+    func didRemove(_ ids: Set<String>) {
+        removedCount += ids.count
+        library.items.removeAll { ids.contains($0.id) }
+        runItems.removeAll { ids.contains($0.id) }
+        cleanup?.items.removeAll { ids.contains($0.id) }
+        if cleanup?.items.isEmpty == true { cleanup = nil }
+        filter()
+    }
+
+    func retryFailed() {
+        guard let stats, !busy, !stats.failedIDs.isEmpty else { return }
+        let failed = runItems.filter { stats.failedIDs.contains($0.id) }
+        start(trial:false,retry:failed)
+    }
+
+    func start(trial: Bool, retry: [Item]? = nil) {
         guard !busy, let destination, selected > 0 else { return }
-        var items = available.filter { settings.kinds.contains($0.kind) }
+        var items = retry ?? available.filter { settings.kinds.contains($0.kind) }
         if trial { items = sample(items) }
-        let options = settings
+        guard !items.isEmpty else { return }
+        var options = settings
+        if retry != nil { options.skip = true }
+        trialRun = trial
+        cleanup = nil
+        removedCount = 0
+        runItems = items
+        let id = UUID()
+        runID = id
+        elapsed = 0
+        snapshot = Snapshot()
+        let monitor = Monitor(options.performance)
+        UserDefaults.standard.set(options.performance.rawValue,forKey:"performance")
         UserDefaults.standard.set(options.preset.rawValue, forKey: "preset")
         UserDefaults.standard.set(options.layout.rawValue, forKey: "layout")
         busy = true
@@ -136,19 +212,44 @@ import Photos
             defer { ProcessInfo.processInfo.endActivity(token); finish() }
             do {
                 let dest = try Destination(destination)
-                let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                    .appendingPathComponent("Photos Exporter", isDirectory: true)
-                let store = try Store(dest,database: support.appendingPathComponent("history.sqlite"))
+                let store = try Store(dest,database:Store.historyURL)
                 let scratch = try Scratch()
                 defer { scratch.finish() }
-                let engine = Engine(settings: options, store: store, gate: gate, staging: scratch.url,
-                    note: { text in Task { @MainActor in if self.exporting { self.activity = text } } },
-                    update: { value in Task { @MainActor in if self.exporting { self.stats = value } } })
-                let final = await engine.run(items)
+                let engine = Engine(monitor:monitor, settings:options, store:store, gate:gate, staging:scratch.url,
+                    update: { value in Task { @MainActor in
+                        if self.exporting && self.runID == id { self.stats = value }
+                    } })
+                let ticker = Task {
+                    var status = "Checking"
+                    var tick = 0
+                    while !Task.isCancelled && exporting && runID == id {
+                        if tick % 10 == 0 {
+                            status = await Self.health(dest)
+                            guard !Task.isCancelled && exporting && runID == id else { break }
+                        }
+                        snapshot = monitor.snapshot(destination:status)
+                        if !paused { elapsed = Date().timeIntervalSince(started) }
+                        tick += 1
+                        try? await Task.sleep(for:.milliseconds(400))
+                    }
+                }
+                let (final, outputs) = await engine.run(items)
+                ticker.cancel()
+                snapshot = monitor.snapshot(destination:final.message == nil ? await Self.health(dest) : "Check folder")
+                elapsed = (paused ? pauseTime : Date()).timeIntervalSince(started)
                 stats = final
+                if !final.stopped, final.remaining == 0, !outputs.isEmpty {
+                    cleanup = Cleanup(destination:dest,preset:options.preset,
+                                      items:items.filter { outputs[$0.id] != nil },outputs:outputs)
+                }
                 if let message = final.message { self.error = message }
             } catch { self.error = error.localizedDescription; stats = nil }
         }
+    }
+
+    private nonisolated static func health(_ destination: Destination) async -> String {
+        do { try destination.check(); return "Writable" }
+        catch { return "Unavailable" }
     }
 
     private func finish() {
@@ -164,7 +265,8 @@ import Photos
         if paused { pauseTime = Date() }
         else { started.addTimeInterval(Date().timeIntervalSince(pauseTime)) }
         let value = paused
-        Task { await gate.pause(value) }
+        let current = gate
+        Task { await current.pause(value) }
     }
 
     func cancel() { cancelling = true; work?.cancel() }

@@ -20,14 +20,23 @@ struct ExportView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let stats = m.stats {
+                Dashboard(m:m,stats:stats)
+            } else {
             HStack(spacing: 0) {
                 sidebar.frame(width: 290).background(.quaternary.opacity(0.45))
                 Divider()
                 ScrollView { details.padding(26) }
             }
             .disabled(m.busy)
+            .sheet(isPresented:$m.showCleanup) {
+                if let cleanup = m.cleanup {
+                    CleanupReview(cleanup:cleanup,scope:"Previous exports",onRemoved:m.didRemove)
+                }
+            }
             Divider()
             footer.padding(.horizontal,24).padding(.vertical,18)
+            }
         }
         .tint(teal)
         .alert("Photos Exporter", isPresented: Binding(get: {m.error != nil}, set: { if !$0 { m.error = nil } })) {
@@ -47,6 +56,15 @@ struct ExportView: View {
             Button { m.scan() } label: {
                 Label(m.scanned ? "Scan again" : "Scan library", systemImage: m.scanned ? "arrow.clockwise" : "magnifyingglass").frame(maxWidth: .infinity)
             }.controlSize(.large).buttonStyle(.bordered).keyboardShortcut("r", modifiers: .command)
+            Button { m.reviewPreviousExports() } label: {
+                Label("Review previous exports…",systemImage:"clock.arrow.circlepath").frame(maxWidth:.infinity)
+            }
+            .controlSize(.large)
+            .disabled(m.destination == nil || (m.scanned && m.selected == 0))
+            .help("Find items backed up with this folder, layout, preset and selection. No new files are exported.")
+            if m.reused > 0 {
+                Text("\(m.reused.formatted()) cached items reused").foregroundStyle(.secondary).font(.caption)
+            }
             Divider()
             HStack {
                 Text("Media types").font(.headline)
@@ -73,12 +91,16 @@ struct ExportView: View {
                     if !enabled, m.albums.contains(where: { $0.shared && $0.id == m.settings.album }) { m.settings.album = "" }
                 }
             Spacer(minLength: 0)
-            Label("Originals stay in Photos", systemImage: "lock").foregroundStyle(.secondary).font(.callout)
+            if m.removedCount > 0 {
+                Label("\(m.removedCount.formatted()) removed from Photos",systemImage:"checkmark.circle").foregroundStyle(teal)
+            } else {
+                Label("Export never deletes originals", systemImage: "lock").foregroundStyle(.secondary).font(.callout)
+            }
         }.padding(22)
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 19) {
+        VStack(alignment: .leading, spacing: 14) {
             Text("Export settings").font(.title.bold())
             VStack(alignment: .leading,spacing: 12) {
                 Picker("Album",selection: $m.settings.album) {
@@ -119,6 +141,13 @@ struct ExportView: View {
                 }
             }
             Divider()
+            VStack(alignment:.leading,spacing:8) {
+                Text("Performance").font(.headline)
+                Picker("Performance",selection:$m.settings.performance) {
+                    ForEach(Performance.allCases,id: \.self) { Text($0.rawValue).tag($0) }
+                }.pickerStyle(.segmented).labelsHidden()
+                Text(m.settings.performance.detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+            }
             Toggle("Skip previously exported files", isOn: $m.settings.skip)
             Toggle("Download missing files from iCloud", isOn: $m.settings.network)
             Text("Supported metadata, including location, is retained where possible. Live Photos and RAW originals are preserved.")
@@ -130,34 +159,14 @@ struct ExportView: View {
         if m.busy {
             VStack(alignment: .leading,spacing: 10) {
                 HStack {
-                    VStack(alignment: .leading,spacing: 5) {
-                        Text(m.cancelling ? "Stopping after active requests…" : m.paused ? "Paused after active files" : m.activity).lineLimit(1).truncationMode(.middle)
-                        if let stats = m.stats {
-                            TimelineView(.periodic(from: m.started,by: 1)) { context in
-                                Text(summary(stats, context.date)).monospacedDigit().font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
+                    Text(m.cancelling ? "Stopping…" : m.activity)
                     Spacer()
-                    if m.exporting { Button(m.paused ? "Resume" : "Pause") { m.pause() }.disabled(m.cancelling) }
                     Button("Cancel") { m.cancel() }.disabled(m.cancelling)
                 }
-                if let stats = m.stats { ProgressView(value: Double(stats.done), total: Double(max(stats.total,1))) }
-                else { ProgressView().progressViewStyle(.linear) }
+                ProgressView().progressViewStyle(.linear)
             }
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                if let s = m.stats {
-                    HStack {
-                        Text("\(s.stopped ? "Stopped" : "Local export finished") · \(s.exported) saved · \(s.skipped) skipped · \(s.failed) failed · \(bytes(s.output)) written · \(bytes(max(0,s.input-s.output))) saved").font(.callout)
-                        Spacer()
-                        if !s.issues.isEmpty { Button("Save issues…") { m.report() } }
-                        Button("Show files") {
-                            if let url = m.destination { NSWorkspace.shared.open(url.appendingPathComponent("Photos Export")) }
-                        }
-                        Button { m.stats = nil } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
-                    }
-                }
                 HStack {
                     VStack(alignment: .leading,spacing: 4) {
                         Text(m.scanned ? "\(m.selected.formatted()) items selected" : "Scan your library to get started").font(.headline)
@@ -174,12 +183,4 @@ struct ExportView: View {
         }
     }
 
-    private func summary(_ stats: Stats, _ now: Date) -> String {
-        let elapsed = max(1, now.timeIntervalSince(m.started))
-        let rate = Double(stats.done)/elapsed
-        let eta = rate > 0 && !m.paused ? " · ~\(Int(ceil(Double(stats.total - stats.done)/rate/60))) min left" : ""
-        let saved = stats.input - stats.output
-        return "\(stats.done)/\(stats.total) · \(stats.failed) failed · \(bytes(max(0,saved))) saved" +
-            (m.paused ? "" : String(format: " · %.1f items/min",rate*60) + eta)
-    }
 }

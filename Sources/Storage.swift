@@ -66,13 +66,13 @@ struct Destination: Sendable {
         }
     }
 
-    func directory(_ relative: String) throws -> URL {
+    func directory(_ relative: String, create: Bool = true) throws -> URL {
         try check()
         var current = base
         for part in ["Photos Export"] + relative.split(separator: "/").map(String.init) {
             guard part != ".", part != ".." else { throw DestinationError("Unsafe destination.") }
             current.appendPathComponent(part, isDirectory: true)
-            if !fm.fileExists(atPath: current.path) {
+            if create && !fm.fileExists(atPath: current.path) {
                 try fm.createDirectory(at: current, withIntermediateDirectories: false)
             }
             let info = try current.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
@@ -89,25 +89,83 @@ struct Record {
     let size: Int64
     let stamp: String
     let pending: String
+    let checksum: String?
+}
+
+// Keep the exact output that the queue accepted, even if another run later
+// replaces its history entry. Older records can still be skipped on export.
+struct SavedFile: Sendable {
+    let folder: String
+    let name: String
+    let size: Int64
+    let stamp: String
+    let checksum: String?
+
+    static func digest(_ url: URL) throws -> String {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var hash = SHA256()
+        while true {
+            try Task.checkCancellation()
+            guard let chunk = try autoreleasepool(invoking: { try file.read(upToCount: 1024 * 1024) }),
+                  !chunk.isEmpty else { break }
+            hash.update(data: chunk)
+        }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func timestamp(_ file: URL) throws -> String {
+        let values = try file.resourceValues(forKeys: [.contentModificationDateKey,.isRegularFileKey,.isSymbolicLinkKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw Problem("Invalid output file.") }
+        return String(values.contentModificationDate?.timeIntervalSince1970 ?? 0)
+    }
+
+    func recordedURL(_ destination: Destination) throws -> URL {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else { throw Problem("Invalid backup name.") }
+        let url = try destination.directory(folder, create:false).appendingPathComponent(name)
+        guard try Self.timestamp(url) == stamp, try length(url) == size, fm.isReadableFile(atPath:url.path) else {
+            throw Problem("Backup changed or unavailable.")
+        }
+        return url
+    }
+
+    func matches(_ destination: Destination, checkContents: Bool) throws -> Bool {
+        guard let checksum, !checksum.isEmpty else { return false }
+        let url = try recordedURL(destination)
+        if checkContents { return try Self.digest(url) == checksum }
+        return true
+    }
 }
 
 // Only this actor writes to the history and publishes files, even when encoders run in parallel.
 actor Store {
     private let db: OpaquePointer
+    private let lookupSQL: String
     let destination: Destination
 
-    init(_ destination: Destination, database: URL) throws {
+    static var historyURL: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("Photos Exporter/history.sqlite")
+    }
+
+    init(_ destination: Destination, database: URL, readOnly: Bool = false) throws {
         self.destination = destination
-        try fm.createDirectory(at: database.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if !readOnly { try fm.createDirectory(at: database.deletingLastPathComponent(), withIntermediateDirectories: true) }
         var handle: OpaquePointer?
-        guard sqlite3_open(database.path, &handle) == SQLITE_OK, let handle else {
+        let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE
+        guard sqlite3_open_v2(database.path, &handle,flags,nil) == SQLITE_OK, let handle else {
             sqlite3_close(handle)
             throw Problem("Cannot open local export history.")
         }
         db = handle
         sqlite3_busy_timeout(handle, 5000)
-        let sql = "CREATE TABLE IF NOT EXISTS outputs (id TEXT PRIMARY KEY, name TEXT, size INTEGER, stamp TEXT, pending TEXT)"
-        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK else {
+        let hasChecksums = sqlite3_table_column_metadata(handle,nil,"outputs","checksum",nil,nil,nil,nil,nil) == SQLITE_OK
+        let column = readOnly && !hasChecksums ? "NULL" : "checksum"
+        lookupSQL = "SELECT name,size,stamp,pending,\(column) FROM outputs WHERE id=?"
+        if readOnly { return }
+        let sql = "CREATE TABLE IF NOT EXISTS outputs (id TEXT PRIMARY KEY, name TEXT, size INTEGER, stamp TEXT, pending TEXT, checksum TEXT)"
+        guard sqlite3_exec(handle, sql, nil, nil, nil) == SQLITE_OK,
+              sqlite3_table_column_metadata(handle,nil,"outputs","checksum",nil,nil,nil,nil,nil) == SQLITE_OK ||
+              sqlite3_exec(handle,"ALTER TABLE outputs ADD COLUMN checksum TEXT",nil,nil,nil) == SQLITE_OK else {
             sqlite3_close(handle)
             throw Problem("Cannot initialize export history.")
         }
@@ -130,7 +188,8 @@ actor Store {
         case SQLITE_DONE: return nil
         case SQLITE_ROW:
             func string(_ i: Int32) -> String { String(cString: sqlite3_column_text(stmt, i)) }
-            return Record(name: string(0), size: sqlite3_column_int64(stmt, 1), stamp: string(2), pending: string(3))
+            return Record(name: string(0), size: sqlite3_column_int64(stmt, 1), stamp: string(2), pending: string(3),
+                          checksum: sqlite3_column_text(stmt, 4).map { String(cString:$0) })
         default: throw Problem(String(cString: sqlite3_errmsg(db)))
         }
     }
@@ -139,35 +198,42 @@ actor Store {
         hashString(destination.root.path + "\u{0}" + folder + "\u{0}" + id)
     }
 
-    private func stamp(_ file: URL) throws -> String {
-        let values = try file.resourceValues(forKeys: [.contentModificationDateKey,.isRegularFileKey,.isSymbolicLinkKey])
-        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw Problem("Invalid output file.") }
-        return String(values.contentModificationDate?.timeIntervalSince1970 ?? 0)
+    // Review never repairs pending exports, creates folders or modifies history.
+    func completedFiles(_ folder: String, ids: [String]) throws -> [SavedFile]? {
+        guard !ids.isEmpty else { return nil }
+        var files = [SavedFile]()
+        for id in ids {
+            guard let record = try query(lookupSQL,[key(folder,id)]), record.pending.isEmpty,
+                  record.size > 0, !record.stamp.isEmpty else { return nil }
+            files.append(SavedFile(folder:folder,name:record.name,size:record.size,stamp:record.stamp,checksum:record.checksum))
+        }
+        guard Set(files.map(\.name)).count == files.count else { return nil }
+        return files
     }
 
-    func existing(_ folder: String, _ id: String) throws -> Int64? {
+    func existing(_ folder: String, _ id: String) throws -> SavedFile? {
         let k = key(folder,id)
-        guard let record = try query("SELECT name,size,stamp,pending FROM outputs WHERE id=?", [k]),
+        guard let record = try query(lookupSQL, [k]),
               (record.name as NSString).lastPathComponent == record.name else { return nil }
         let dir = try destination.directory(folder)
         let url = dir.appendingPathComponent(record.name)
         if record.pending.hasPrefix(".photos-export-"), record.pending.hasSuffix(".partial"), !record.pending.contains("/") {
             let temp = dir.appendingPathComponent(record.pending)
             if fm.fileExists(atPath: temp.path) {
-                _ = try stamp(temp)
+                _ = try SavedFile.timestamp(temp)
                 try fm.removeItem(at: temp)
                 _ = try query("DELETE FROM outputs WHERE id=?", [k])
                 return nil
             }
         }
-        guard (try? length(url)) == record.size, (try? stamp(url)) == record.stamp else { return nil }
+        guard (try? length(url)) == record.size, (try? SavedFile.timestamp(url)) == record.stamp else { return nil }
         if !record.pending.isEmpty {
             _ = try query("UPDATE outputs SET pending='' WHERE id=?", [k])
         }
-        return record.size
+        return SavedFile(folder:folder,name:record.name,size:record.size,stamp:record.stamp,checksum:record.checksum)
     }
 
-    func publish(_ source: URL, folder: String, id: String, stem: String, date: Date?) throws -> Int64 {
+    func publish(_ source: URL, folder: String, id: String, stem: String, date: Date?) throws -> SavedFile {
         let dir = try destination.directory(folder)
         let size = try length(source)
         try checkSpace(dir, needed: size)
@@ -181,18 +247,20 @@ actor Store {
         }
         let part = dir.appendingPathComponent(".photos-export-\(UUID()).partial")
         let k = key(folder,id)
-        let sql = "INSERT OR REPLACE INTO outputs VALUES (?,?,?,?,?)"
-        _ = try query(sql, [k, target.lastPathComponent, String(size), "", part.lastPathComponent])
+        let checksum = try SavedFile.digest(source)
+        let sql = "INSERT OR REPLACE INTO outputs (id,name,size,stamp,pending,checksum) VALUES (?,?,?,?,?,?)"
+        _ = try query(sql, [k, target.lastPathComponent, String(size), "", part.lastPathComponent, checksum])
         defer { try? fm.removeItem(at: part) }
         try fm.copyItem(at: source, to: part)
         guard try length(part) == size else { throw Problem("Incomplete copy of \(target.lastPathComponent)") }
         if let date { try? fm.setAttributes([.creationDate:date, .modificationDate:date], ofItemAtPath: part.path) }
         try Task.checkCancellation()
-        _ = try query(sql, [k, target.lastPathComponent, String(size), try stamp(part), part.lastPathComponent])
+        _ = try query(sql, [k, target.lastPathComponent, String(size), try SavedFile.timestamp(part), part.lastPathComponent, checksum])
         try fm.moveItem(at: part, to: target)
         guard try length(target) == size else { throw Problem("Could not verify saved file.") }
-        _ = try query(sql, [k, target.lastPathComponent, String(size), try stamp(target), ""])
-        return size
+        let stamp = try SavedFile.timestamp(target)
+        _ = try query(sql, [k, target.lastPathComponent, String(size), stamp, "", checksum])
+        return SavedFile(folder:folder,name:target.lastPathComponent,size:size,stamp:stamp,checksum:checksum)
     }
 }
 
